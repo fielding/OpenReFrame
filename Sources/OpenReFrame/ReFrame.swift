@@ -12,7 +12,7 @@ public struct DeviceInfo: Codable, Equatable, Sendable {
     public let firmware: String?
     public let battery: Battery
 
-    init(_ bytes: [UInt8]) throws {
+    static func parseFields(_ bytes: [UInt8]) throws -> [UInt8: [UInt8]] {
         var rest = bytes[...]
         var fields = [UInt8: [UInt8]]()
         while !rest.isEmpty {
@@ -22,6 +22,14 @@ public struct DeviceInfo: Codable, Equatable, Sendable {
             fields[key] = Array(rest.prefix(length))
             rest = rest.dropFirst(length)
         }
+        return fields
+    }
+
+    init(_ bytes: [UInt8]) throws {
+        try self.init(fields: Self.parseFields(bytes))
+    }
+
+    init(fields: [UInt8: [UInt8]]) throws {
         guard let raw = fields[1]?.first, raw & 127 <= 100 else {
             throw ReFrameError.invalid("Missing or invalid battery value.")
         }
@@ -71,10 +79,33 @@ public struct MediaSummary: Codable, Equatable, Sendable {
     private var busy = false
     private var closed = false
     private let timeout: Duration
+    private let trace: ((String) -> Void)?
 
-    init(link: Link, timeout: Duration = .seconds(10)) {
+    init(link: Link, timeout: Duration = .seconds(10), trace: ((String) -> Void)? = nil) {
+        self.trace = trace
         self.link = link
         self.timeout = timeout
+    }
+
+    // Match TuneBudsSession.initialize(): the first request is FF (maximum
+    // packet size) and A0 (AI kit support). No clock or configuration writes.
+    static func start(link: Link, trace: ((String) -> Void)? = nil,
+                      startupTimeout: Duration = .seconds(3)) async throws -> ReFrame {
+        let session = ReFrame(link: link, trace: trace)
+        do {
+            trace?("startup: querying packet size and AI support")
+            let fields: [UInt8: [UInt8]] = try await session.exchange(.info, [0xff, 0, 0xa0, 0],
+                                                                      timeout: startupTimeout) { frame in
+                guard frame.command == Command.info.rawValue, frame.type == 2 else { return nil }
+                return try DeviceInfo.parseFields(frame.payload)
+            }
+            // All outgoing packets here are <= 11 bytes. No larger writes needed.
+            trace?("startup: reply received, max packet \(fields[0xff]?.first.map(String.init) ?? "unknown")")
+        } catch ReFrameError.timeout {
+            // Some devices may omit this optional reply. Still try the requested operation.
+            trace?("startup: no capability reply, continuing with default packet size")
+        }
+        return session
     }
 
     public func close() {
@@ -152,7 +183,10 @@ public struct MediaSummary: Codable, Equatable, Sendable {
     private func readInfo(_ keys: [UInt8]) async throws -> DeviceInfo {
         try await exchange(.info, keys.flatMap { [$0, 0] }, timeout: timeout) { frame in
             guard frame.command == Command.info.rawValue && frame.type == 2 else { return nil }
-            return try DeviceInfo(frame.payload)
+            // A delayed capability reply also has opcode 0x27.
+            let fields = try DeviceInfo.parseFields(frame.payload)
+            if fields[1] == nil && (fields[0xff] != nil || fields[0xa0] != nil) { return nil }
+            return try DeviceInfo(fields: fields)
         }
     }
 
@@ -185,7 +219,11 @@ public struct MediaSummary: Codable, Equatable, Sendable {
         // Drain unsolicited traffic accumulated between calls, preserving framing.
         _ = try decoder.feed(link.drain())
         let deadline = ContinuousClock.now.advanced(by: timeout)
-        try link.send(command.request(payload, sequence: sequence))
+        let packet = command.request(payload, sequence: sequence)
+        trace?(String(format: "TX 0x%02X seq=%d bytes=%d", command.rawValue, sequence, packet.count))
+        try link.send(packet)
+        var received = 0
+        var decoded = 0
         sequence = (sequence + 1) & 15
         while ContinuousClock.now < deadline {
             try Task.checkCancellation()
@@ -194,11 +232,16 @@ public struct MediaSummary: Codable, Equatable, Sendable {
                 try await Task.sleep(for: .milliseconds(10))
                 continue
             }
+            received += bytes.count
+            trace?("RX \(bytes.count) bytes")
             for frame in try decoder.feed(bytes) {
+                decoded += 1
+                trace?(String(format: "RX 0x%02X type=%d payload=%d", frame.command, frame.type, frame.payload.count))
                 if let result = try consume(frame) { return result }
             }
             await Task.yield()
         }
+        trace?("timeout: received \(received) bytes, decoded \(decoded) messages")
         throw ReFrameError.timeout(command: command.rawValue)
     }
 }

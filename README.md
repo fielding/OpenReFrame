@@ -2,7 +2,7 @@
 
 A Swift library and command-line tool for talking to ReFrame Moment camera glasses over Bluetooth Classic on macOS. No phone, vendor account, cloud API, or third-party binary SDK is required by the code.
 
-**Experimental.** The initial target is the E1769 with a V821 camera. The Mac has opened its Serial Port service, and CyanBridge on Android has read device information, triggered a photo, and started media sync. OpenReFrame's commands have passed simulated tests. Physical response and image transfer on the Mac still need confirmation.
+**Experimental.** Tested on a ReFrame Moment E1769 running Bluetooth firmware 0.1.1.5. The Mac opened the serial channel and received the model, firmware and battery level directly from the glasses. Standalone camera, media and JPEG commands still need hardware verification.
 
 ## First connection
 
@@ -20,7 +20,13 @@ swift build -c release
 .build/release/reframe info
 ~~~
 
-The first command lists only paired devices with ReFrame names. The second requests battery, model and firmware. Neither activates the camera. If the list is empty, check **Privacy & Security → Bluetooth** for your terminal and restart it after granting access. If several pairs appear, append `--device "exact paired name"` to the command. A renamed device must have the name ReFrame or begin with ReFrame and a space, hyphen or underscore.
+The `list` command reads the paired devices from macOS. The `info` command opens Bluetooth Serial Port Profile, queries packet size and AI support, then requests battery, model and firmware. Neither activates the camera. If the list is empty, check **Privacy & Security → Bluetooth** for your terminal and restart it after granting access. If several pairs appear, append `--device "exact paired name"` to the command. A renamed device must have the name ReFrame or begin with ReFrame and a space, hyphen or underscore.
+
+### Troubleshooting
+
+If `list` works but `info` times out, run `.build/release/reframe info --trace`. Use a freshly built binary. Older builds skipped the initial capability query and could time out waiting for `0x27` on the E1769.
+
+Trace messages go to stderr and include elapsed time, channel, command IDs and byte counts. A successful write means macOS accepted the packet. Look for two `RX 0x27 type=2` replies to confirm both startup and device info. If there are no incoming bytes, disconnect the phone, close other companion apps, and reconnect the glasses to the Mac. When sharing a trace, omit any identifying output from `list`.
 
 ## Commands
 

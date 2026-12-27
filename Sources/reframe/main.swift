@@ -4,7 +4,7 @@ import ImageIO
 import OpenReFrame
 
 let usage = """
-Usage: reframe <command> [--device "exact paired name"] [--json]
+Usage: reframe <command> [--device "exact paired name"] [--json] [--trace]
 
   list                 List paired ReFrame devices, without connecting
   battery              Read charge level and charging state
@@ -13,6 +13,7 @@ Usage: reframe <command> [--device "exact paired name"] [--json]
   media                Read storage usage and media counts
   capture FILE.jpg     Take one AI-mode photo and save a new JPEG via Bluetooth
 
+Use --trace for connection and packet metadata on stderr.
 Pair and connect in macOS Bluetooth settings first. Quit other companion apps.
 """
 
@@ -23,6 +24,7 @@ struct Options {
     var device: String?
     var file: URL?
     var json = false
+    var trace = false
 
     init(_ args: [String]) throws {
         guard let first = args.first, let command = Command(rawValue: first) else {
@@ -32,6 +34,8 @@ struct Options {
         var rest = args.dropFirst()
         while let arg = rest.popFirst() {
             switch arg {
+            case "--trace" where !trace:
+                trace = true
             case "--json" where !json:
                 json = true
             case "--device" where device == nil && command != .list:
@@ -83,7 +87,13 @@ struct Receipt: Encodable {
             : devices.map { "\($0.name)  \($0.connected ? "connected" : "offline")" }.joined(separator: "\n"))
         return
     }
-    let glasses = try await ReFrame.connect(named: options.device)
+    let start = ContinuousClock.now
+    let trace: (String) -> Void = { message in
+        let elapsed = start.duration(to: .now).components
+        let ms = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
+        FileHandle.standardError.write(Data("[+\(ms)ms] \(message)\n".utf8))
+    }
+    let glasses = try await ReFrame.connect(named: options.device, trace: options.trace ? trace : nil)
     defer { glasses.close() }
     switch options.command {
     case .list: break

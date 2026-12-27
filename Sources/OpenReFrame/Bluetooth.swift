@@ -9,7 +9,8 @@ extension ReFrame {
     }
 
     /// Connects to one previously paired headset using its live Serial Port service.
-    public static func connect(named name: String? = nil) async throws -> ReFrame {
+    public static func connect(named name: String? = nil, trace: ((String) -> Void)? = nil) async throws -> ReFrame {
+        trace?("checking paired ReFrame devices")
         let matches = ClassicLink.paired.filter { name == nil || $0.name == name }
         guard matches.count == 1, let device = matches.first else {
             throw ReFrameError.connection(matches.isEmpty
@@ -17,9 +18,10 @@ extension ReFrame {
                 : "Multiple matching glasses. Specify a unique exact name with --device.")
         }
         let link = ClassicLink()
+        link.trace = trace
         do {
             try await link.open(device)
-            return ReFrame(link: link)
+            return try await ReFrame.start(link: link, trace: trace)
         } catch {
             link.close()
             throw error
@@ -43,6 +45,9 @@ public struct PairedDevice: Codable, Equatable, Sendable {
         return devices.filter { matches($0.name ?? "") }
     }
 
+    var trace: ((String) -> Void)?
+    // Keep stable packet storage until IOBluetooth acknowledges the asynchronous write.
+    private var writes: [Int: NSMutableData] = [:]
     private var channel: IOBluetoothRFCOMMChannel?
     private var sdpStatus: IOReturn?
     private var incoming = [UInt8]()
@@ -59,6 +64,7 @@ public struct PairedDevice: Codable, Equatable, Sendable {
         guard device.isConnected() else {
             throw ReFrameError.connection("Connect the glasses in macOS Bluetooth settings first.")
         }
+        trace?("Bluetooth connected, querying SPP")
         try Self.check(device.performSDPQuery(self), "Starting service discovery")
         try await wait(for: .seconds(15), device: device, phase: "service discovery") { sdpStatus != nil }
         guard let status = sdpStatus else { throw ReFrameError.connection("No service discovery result.") }
@@ -69,6 +75,7 @@ public struct PairedDevice: Codable, Equatable, Sendable {
               service.getRFCOMMChannelID(&id) == 0, (1...30).contains(id) else {
             throw ReFrameError.connection("No Bluetooth Serial Port service (1101) on this headset.")
         }
+        trace?("SPP on RFCOMM \(id)")
         var next: IOBluetoothRFCOMMChannel?
         try Self.check(device.openRFCOMMChannelAsync(&next, withChannelID: id, delegate: self), "Opening RFCOMM")
         guard let serial = next else { throw ReFrameError.connection("Missing RFCOMM channel.") }
@@ -78,6 +85,7 @@ public struct PairedDevice: Codable, Equatable, Sendable {
         }
         // On some versions of macOS the channel opens without an open callback.
         try await wait(for: .seconds(25), device: device, phase: "RFCOMM open") { serial.isOpen() }
+        trace?("RFCOMM open, MTU \(serial.getMTU())")
         guard serial.getID() == id else { throw ReFrameError.connection("Unexpected channel ID.") }
     }
 
@@ -101,10 +109,13 @@ public struct PairedDevice: Codable, Equatable, Sendable {
         guard let channel, channel.isOpen(), bytes.count <= channel.getMTU() else {
             throw ReFrameError.connection("Serial channel unavailable or packet too large.")
         }
-        var packet = bytes
-        let status = packet.withUnsafeMutableBytes { raw in
-            channel.writeAsync(raw.baseAddress!, length: UInt16(raw.count), refcon: nil)
-        }
+        guard writes.count < 32 else { throw ReFrameError.connection("Bluetooth writes stalled.") }
+        let packet = NSMutableData(data: Data(bytes))
+        let pointer = packet.mutableBytes
+        let key = Int(bitPattern: pointer)
+        writes[key] = packet
+        let status = channel.writeAsync(pointer, length: UInt16(packet.length), refcon: pointer)
+        if status != 0 { writes[key] = nil }
         try Self.check(status, "Sending Bluetooth packet")
     }
 
@@ -123,6 +134,7 @@ public struct PairedDevice: Codable, Equatable, Sendable {
             _ = channel.close()
         }
         channel = nil
+        writes.removeAll()
     }
 
     @objc(sdpQueryComplete:status:)
@@ -138,8 +150,11 @@ public struct PairedDevice: Codable, Equatable, Sendable {
 
     nonisolated func rfcommChannelWriteComplete(_ channel: IOBluetoothRFCOMMChannel!,
                                                 refcon: UnsafeMutableRawPointer!, status: IOReturn) {
-        if status != 0 {
-            DispatchQueue.main.async { self.failure = .connection("RFCOMM write failed (\(status)).") }
+        let key = Int(bitPattern: refcon)
+        DispatchQueue.main.async {
+            self.writes[key] = nil
+            self.trace?("RFCOMM write complete, status \(status)")
+            if status != 0 { self.failure = .connection("RFCOMM write failed (\(status)).") }
         }
     }
 

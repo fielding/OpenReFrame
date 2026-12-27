@@ -69,6 +69,35 @@ private func packet(_ cmd: UInt8, _ type: UInt8, _ payload: [UInt8]) -> [UInt8] 
         try check(Command.info.request([], sequence: 16).first == 0)
     }
 
+    static func startup() async throws {
+        // Synthetic fields with the observed E1769 response sizes (11 and 23 bytes).
+        let caps = packet(0x27, 2, [0xff, 1, 255, 0xa0, 1, 1])
+        let fields: [UInt8] = [1, 1, 92, 2, 4, 5, 1, 1, 0, 0x86, 7] + Array("E1769".utf8) + [0, 0]
+        let status = packet(0x27, 2, fields)
+        let expected: [[UInt8]] = [
+            [0, 0x27, 1, 0, 4, 0xff, 0, 0xa0, 0],
+            [1, 0x27, 1, 0, 6, 1, 0, 2, 0, 0x86, 0]
+        ]
+        for replies in [[[caps], [status]], [[], [caps + status]], [[], [status]]] {
+            var trace = [String]()
+            let link = Script(replies)
+            let device = try await ReFrame.start(link: link, trace: { trace.append($0) },
+                                                 startupTimeout: .milliseconds(5))
+            let info = try await device.info()
+            try check(info.model == "E1769" && info.battery.percent == 92 && info.firmware == "0.1.1.5")
+            try check(link.writes == expected)
+            try check(!trace.joined().contains("E1769"))
+            try check(trace.contains(where: { $0.contains("seq=1") }))
+            if replies[0].isEmpty {
+                try check(trace.contains("timeout: received 0 bytes, decoded 0 messages"))
+            } else {
+                try check(trace.contains("startup: reply received, max packet 255"))
+                try check(trace.contains("RX 11 bytes") && trace.contains("RX 23 bytes"))
+            }
+            device.close()
+        }
+    }
+
     static func status() async throws {
         let reply: [UInt8] = [1, 1, 0xd2, 2, 4, 5, 1, 1, 0, 0x86, 6] + Array("E1769".utf8) + [0]
         let link = Script([[packet(0x27, 3, []), packet(0x27, 2, reply)], [packet(0x27, 2, [1, 1, 40])]])
@@ -163,17 +192,19 @@ private func packet(_ cmd: UInt8, _ type: UInt8, _ payload: [UInt8]) -> [UInt8] 
 @main struct Runner {
     @MainActor static func main() async throws {
         try Checks.codec()
+        try await Checks.startup()
         try await Checks.status()
         try await Checks.cameraAndMedia()
         try await Checks.photos()
         try await Checks.failures()
         try Checks.bluetooth()
-        print("6 suites passed: codec, status, camera and media, photos, failures, Bluetooth selectors")
+        print("7 suites passed: codec, startup, status, camera and media, photos, failures, Bluetooth selectors")
     }
 }
 #else
 final class ProtocolTests: XCTestCase {
     func testCodec() async throws { try await Checks.codec() }
+    func testStartup() async throws { try await Checks.startup() }
     func testStatus() async throws { try await Checks.status() }
     func testCameraAndMedia() async throws { try await Checks.cameraAndMedia() }
     func testPhotos() async throws { try await Checks.photos() }

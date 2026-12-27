@@ -4,6 +4,12 @@ These are implementation notes for the subset of Bluetrum AB Mate used here. Com
 
 The paired headset advertises Serial Port Profile (UUID 0x1101). Query SDP at connection time. On the first E1769 the serial channel was 1, and channel 2 served hands-free audio. The serial connection stayed quiet during two manual shutter presses. The client sends a request to initiate each operation.
 
+## Startup
+
+OpenReFrame sends `00 27 01 00 04 FF 00 A0 00` once when opening the link, following CyanBridge. This queries maximum packet size and AI kit support. The next request has sequence 1. If the initial reply is absent after three seconds, the client proceeds with the default packet size. A late capability reply is ignored when waiting for battery information.
+
+On an E1769 with Bluetooth firmware 0.1.1.5 the updated client saw RFCOMM MTU 256, an 11-byte startup reply reporting a maximum packet size of 255, then a 23-byte device info reply. The first successful run took 389 ms including discovery. The earlier build timed out on device info. Both startup ordering and asynchronous buffer lifetime changed between runs, so the cause has not been isolated.
+
 ## Packets
 
 Each packet starts with five bytes, followed by the specified number of data bytes.
