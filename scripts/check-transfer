@@ -1,0 +1,30 @@
+#!/bin/bash
+# Run in a Bluetooth-enabled terminal from a checkout of OpenReFrame.
+# Copy one existing photo locally. Never take a photo, delete one or upload logs.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+if [[ $# -gt 0 && ! ( $# -eq 2 && "$1" == "--ssid" ) ]]; then
+  echo "Usage: scripts/check-transfer [--ssid NAME]" >&2
+  exit 2
+fi
+swift build -c release
+rf=.build/release/reframe
+dir=$(mktemp -d "$PWD/.build/transfer.XXXXXXXX")
+log="$dir/trace.log"
+printf 'Local test directory: %s\n' "$dir"
+# The network name, password and readiness prompt use the controlling TTY
+# directly. Record only diagnostics needed for transport debugging.
+run() {
+  "$rf" "$@" --trace 2>&1 | awk -v destination="$log" '
+    { print; fflush() }
+    /^\[\+[0-9]+ms\] / || /^reframe: / { print >> destination; fflush(destination) }
+  '
+}
+run info
+run wifi
+run media
+run pull "$dir/original.jpg" "$@"
+sips -g pixelWidth -g pixelHeight "$dir/original.jpg" | awk -v destination="$log" '
+  /pixelWidth:|pixelHeight:/ { print; print >> destination }
+'

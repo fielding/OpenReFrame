@@ -13,16 +13,29 @@ func cameraNetwork(_ options: Options) throws -> CameraNetwork? {
         return try CameraNetwork(ssid: ssid, password: String(cString: input), hostedByGlasses: false)
     }
     let network = try CameraNetwork.temporary()
-    if options.join { return network }
     guard let terminal = FileHandle(forWritingAtPath: "/dev/tty") else {
         throw ReFrameError.invalid("Run in a terminal to see the temporary Wi-Fi details.")
     }
     terminal.write(Data("""
-    When the network appears, join it in the Mac Wi-Fi menu. Stay connected without Internet.
-    Wi-Fi network   \(network.ssid)\n    Wi-Fi password  \(network.password)
-    Keep this password private. Return to your usual Wi-Fi after the command finishes.
+    Wi-Fi network   \(network.ssid)
+    Wi-Fi password  \(network.password)
+    Keep this password private. Stay on the camera Wi-Fi even without Internet.
+    The camera gives you about 30 seconds to join after startup.
 
     """.utf8))
+    if !options.join {
+        // Open /dev/tty separately so binary stdout and piped stdin still work.
+        terminal.write(Data("Copy the password now. Press Return when ready to start the hotspot. ".utf8))
+        guard let input = FileHandle(forReadingAtPath: "/dev/tty") else {
+            throw ReFrameError.invalid("Cannot read from the terminal.")
+        }
+        while true {
+            if Task.isCancelled { throw CancellationError() }
+            guard let data = try input.read(upToCount: 1), let byte = data.first else { throw CancellationError() }
+            if byte == 10 || byte == 13 { break }
+        }
+        terminal.write(Data("Join the network in the Mac Wi-Fi menu now.\n".utf8))
+    }
     return network
 }
 
@@ -66,22 +79,30 @@ func joinCameraWiFi(_ network: CameraNetwork) async {
         return
     }
     report("Waiting for the glasses hotspot. The Mac may lose internet until the transfer finishes.")
-    let deadline = ContinuousClock.now.advanced(by: .seconds(40))
+    let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+    var phase = "scan"
     while !Task.isCancelled && ContinuousClock.now < deadline {
         do {
             try await Task.sleep(for: .seconds(1))
+            phase = "scan"
             let candidates = try wifi.scanForNetworks(withSSID: Data(network.ssid.utf8))
             try Task.checkCancellation()
+            if !candidates.isEmpty && candidates.allSatisfy({ $0.ssid == nil }) {
+                report("macOS hid the Wi-Fi names. Join manually now with the password above.")
+                return
+            }
             guard let target = candidates.first(where: { $0.ssid == network.ssid }) else { continue }
+            phase = "association"
             try wifi.associate(to: target, password: network.password)
             report("Joined the camera Wi-Fi. Waiting for an address.")
             return
         } catch is CancellationError { return }
-        catch { continue }
+        catch {
+            guard !Task.isCancelled else { return }
+            report("Wi-Fi \(phase) failed (code \((error as NSError).code)). Join manually now with the password above.")
+            return
+        }
     }
     guard !Task.isCancelled else { return }
-    report("Could not auto-join. Check Wi-Fi permissions or join manually using the details in your terminal.")
-    if let tty = FileHandle(forWritingAtPath: "/dev/tty") {
-        tty.write(Data("Wi-Fi network   \(network.ssid)\nWi-Fi password  \(network.password)\n".utf8))
-    }
+    report("Camera network not found automatically. Join manually now with the password above.")
 }

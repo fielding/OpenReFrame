@@ -62,7 +62,9 @@ sips -g pixelWidth -g pixelHeight original.jpg
 
 For `pull`, `photos` or `stream`, the CLI requests a temporary hotspot on the glasses. With `--join`, OpenReFrame asks CoreWLAN to associate to that exact network automatically. This temporarily switches the Mac away from its usual Wi-Fi and may interrupt internet access. If macOS cannot find it, the CLI shows manual instructions. If the network does not reconnect after the command, select your normal Wi-Fi again.
 
-For manual setup, omit `--join`. Find **Wi-Fi network** and **Wi-Fi password** at the top of your terminal. Choose that AiGlass network in the Mac Wi-Fi menu, enter the generated password and stay connected even without internet access. Keep the credentials out of bug reports. Rejoin your normal network afterward. Every invocation generates new credentials. If the command times out, use the next invocation's credentials.
+For manual setup, omit `--join`. The prompt waits for Return before activating the hotspot. Copy the password first, press Return, then open the Mac Wi-Fi menu right away. The E1769 left download mode about 30 seconds after its hotspot became available. Find **Wi-Fi network** and **Wi-Fi password** at the top of your terminal. Choose that AiGlass network in the Mac Wi-Fi menu, enter the generated password and stay connected even without internet access. Keep the credentials out of bug reports. Rejoin your normal network afterward. Every invocation generates new credentials. If the command times out, use the next invocation's credentials.
+
+For a guided test from Ghostty, run `./scripts/check-transfer`. It builds the release executable, checks the connected device, then pulls one existing photo. The original JPEG and a diagnostic log stay under a new ignored `.build/transfer.*` directory. Wi-Fi credentials are displayed directly on the terminal and excluded from the log. Review logs before sharing. No separate agent is required.
 
 With multiple photos, `pull` uses the greatest timestamp in the filenames when it can identify a unique newest image. To choose one yourself, run `photos`, then `pull original.jpg --name "exact/remote.jpg"`. A new connection is needed for each command.
 
@@ -70,7 +72,7 @@ Alternatively use `--ssid NAME` on those three commands while the Mac is on a tr
 
 ## Video and Bluetooth preview
 
-With a supported camera and ffplay in your PATH, run `"$rf" stream --trace` to request RTSP, or `"$rf" stream - | ffplay -i -` to pipe video through ffmpeg. A status of 6 or 254 on E8 means the firmware refused this mode. The Wi-Fi capability mask alone does not establish RTSP support. Ctrl-C requests cleanup. Avoid starting a transfer during recording.
+With a supported camera and ffplay in your PATH, run `"$rf" stream --trace` to request RTSP, or `"$rf" stream - | ffplay -i -` to pipe video through ffmpeg. The E1769 on firmware 0.1.1.5 returned status 254 on E8 before Wi-Fi association on both macOS and CyanBridge. A status of 6 or 254 means the firmware refused this mode. The Wi-Fi capability mask alone does not establish RTSP support. Ctrl-C requests cleanup. Avoid starting a transfer during recording.
 
 For a slow preview independent of RTSP or Wi-Fi, use repeated Bluetooth snapshots. Each frame requests a new photo and can trigger a shutter sound or light. On the test unit one Bluetooth capture took roughly three seconds. This is a series of stills without audio. Omit `--frames` to continue until Ctrl-C.
 

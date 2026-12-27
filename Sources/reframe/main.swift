@@ -127,6 +127,10 @@ struct Receipt: Encodable {
     }
     let player = options.command == .stream ? try Player(pipe: options.pipe) : nil
     let network = try cameraNetwork(options)
+    // The credential/ready prompts use a blocking TTY read. Keep the normal
+    // SIGINT handler until they finish so Ctrl-C also works at the prompt.
+    signal(SIGINT, SIG_IGN)
+    interrupt.resume()
     let glasses = try await ReFrame.connect(named: options.device, trace: options.trace ? trace : nil)
     defer { glasses.close() }
     var association: Task<Void, Never>?
@@ -209,9 +213,7 @@ let job = Task { @MainActor in
     }
 }
 signal(SIGPIPE, SIG_IGN)
-signal(SIGINT, SIG_IGN)
 let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
 interrupt.setEventHandler { job.cancel() }
-interrupt.resume()
 // Keep the main run loop available for IOBluetooth service and channel callbacks.
 RunLoop.main.run()
