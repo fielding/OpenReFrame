@@ -1,0 +1,23 @@
+OpenReFrame
+Copyright 2026 OpenReFrame contributors
+
+The Swift protocol implementation and fixtures are adapted from the
+CyanBridge project's TuneBuds Kotlin sources, licensed under Apache-2.0.
+https://github.com/FerSaiyan/Alternative-HeyCyan-App-and-SDK
+Revision db48b87669c5096dac1984f367d0d538a67e225e
+Changes include a Swift codec, a narrower command set, bounded buffers,
+a new session implementation, and a native macOS transport.
+
+Original project notice follows.
+
+CyanBridge
+
+The Apache License, Version 2.0 applies to the original CyanBridge source code
+and documentation in this repository unless a more specific license notice
+applies.
+
+Third-party code, SDKs, binaries, documentation, and model artifacts keep their
+original licenses or vendor terms.
+
+See THIRD_PARTY_NOTICES.md and any license or copyright notice stored with the
+relevant component.
