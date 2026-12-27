@@ -2,7 +2,7 @@
 
 A Swift library and command-line tool for talking to ReFrame Moment camera glasses over Bluetooth Classic on macOS. No phone, vendor account, cloud API, or third-party binary SDK is required by the code.
 
-**Experimental.** Tested on a ReFrame Moment E1769 running Bluetooth firmware 0.1.1.5. The Mac opened the serial channel and received the model, firmware and battery level directly from the glasses. Standalone camera, media and JPEG commands still need hardware verification.
+**Experimental.** Tested on a ReFrame Moment E1769 running Bluetooth firmware 0.1.1.5. Direct Mac tests confirmed replies for `info`, `battery`, `camera` (V821), and `media`. The `capture` command also saved a decodable **200 × 125 JPEG** directly over Bluetooth in about three seconds on this unit. This is a low-resolution AI image. Full-resolution Wi-Fi transfer and video streaming remain unimplemented.
 
 ## First connection
 

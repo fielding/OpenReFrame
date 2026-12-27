@@ -36,7 +36,11 @@ A read can contain less than one packet or several. The reader joins matching fr
 
 Device info replies use type-length-value fields. For example, `00 27 02 00 03 01 01 D2` reports 82% and charging. The high bit is the charging flag. Firmware bytes are reversed for display. No serial number is requested.
 
-E9, EA and EF require a zero-status response and a data notification, in either order. E1 also needs a zero status. E3 data starts with 1 for more or 0 for final. Some firmware places the JPEG end marker in the last data chunk and sends a separate final byte count. Check that count when present. The assembler limits an image to 8 MiB. JPEG markers alone cannot prove the integrity of every intermediate byte.
+E9, EA and EF require a zero-status response and a data notification, in either order. E1 also needs a zero status. E3 data starts with 1 for more or 0 for final. Some firmware places the JPEG end marker in the last data chunk and sends a separate final byte count. A nonzero count must equal the assembled JPEG size. The E1769 has also sent a four-byte zero trailer after a JPEG end marker. In that case OpenReFrame treats the length as unavailable and requires an ImageIO decode with complete status before returning a photo. The assembler limits an image to 8 MiB. JPEG markers alone cannot prove the integrity of every intermediate byte.
+
+The E1769 can send the E9 and EF notifications before the corresponding acknowledgement. EA can arrive in the opposite order. The two packets can share one RFCOMM read or span multiple reads. For photos, camera-close (E2) and work-state (F6) notifications may precede the E3 trailer. Wait for that trailer even if the camera has already shut down.
+
+The optional capture trace counts changes in the transport sequence that skip the expected next value. A gap can include other traffic. Without a byte count, even an image that decodes could have visible artifacts.
 
 ## Hardware checklist
 

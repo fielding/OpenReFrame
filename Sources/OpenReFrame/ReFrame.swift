@@ -154,6 +154,10 @@ public struct MediaSummary: Codable, Equatable, Sendable {
     public func captureJPEG() async throws -> Data {
         try await transaction {
             var photo = Photo()
+            let initialGaps = self.decoder.sequenceGaps
+            defer {
+                self.trace?("photo: \(photo.chunks) messages, \(self.decoder.sequenceGaps - initialGaps) transport sequence gaps")
+            }
             var image: Data?
             var accepted = false
             return try await self.exchange(.camera, [1], timeout: .seconds(30)) { frame in
@@ -162,6 +166,9 @@ public struct MediaSummary: Codable, Equatable, Sendable {
                     accepted = true
                 } else if frame.type == 3 && frame.command == Command.photo.rawValue && image == nil {
                     image = try photo.append(frame.payload)
+                    if photo.unreportedLength {
+                        self.trace?("photo: zero length trailer, verified JPEG markers and ImageIO decode")
+                    }
                 }
                 return accepted ? image : nil
             }
@@ -233,10 +240,12 @@ public struct MediaSummary: Codable, Equatable, Sendable {
                 continue
             }
             received += bytes.count
-            trace?("RX \(bytes.count) bytes")
+            if command != .camera { trace?("RX \(bytes.count) bytes") }
             for frame in try decoder.feed(bytes) {
                 decoded += 1
-                trace?(String(format: "RX 0x%02X type=%d payload=%d", frame.command, frame.type, frame.payload.count))
+                if frame.command != Command.photo.rawValue || frame.payload.first != 1 {
+                    trace?(String(format: "RX 0x%02X type=%d payload=%d", frame.command, frame.type, frame.payload.count))
+                }
                 if let result = try consume(frame) { return result }
             }
             await Task.yield()
