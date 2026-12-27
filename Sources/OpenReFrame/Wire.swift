@@ -25,13 +25,22 @@ public enum ReFrameError: Error, LocalizedError, Equatable {
 
 enum Command: UInt8 {
     case info = 0x27, chip = 0xE0, camera = 0xE1, photo = 0xE3
+    case stop = 0xE2, wifi = 0xE6, files = 0xE7, rtsp = 0xE8, wifiState = 0xEC
     case cameraFirmware = 0xE9, storage = 0xEA, counts = 0xEF
 
-    // Every request used here fits in one default 20-byte packet.
-    func request(_ payload: [UInt8], sequence: UInt8) -> [UInt8] {
-        precondition(payload.count <= 15)
-        return [sequence & 15, rawValue, 1, 0, UInt8(payload.count)] + payload
+    func requests(_ payload: [UInt8], sequence: UInt8, limit: Int) throws -> [[UInt8]] {
+        guard (6...260).contains(limit) else { throw ReFrameError.invalid("Invalid Bluetooth packet size.") }
+        let size = limit - 5
+        let count = max(1, (payload.count + size - 1) / size)
+        guard count <= 16 else { throw ReFrameError.invalid("Command exceeds Bluetooth fragment limit.") }
+        return (0..<count).map { index in
+            let chunk = payload.dropFirst(index * size).prefix(size)
+            let fragments = UInt8((count - 1) * 16 + index)
+            let header: [UInt8] = [(sequence &+ UInt8(index)) & 15, rawValue, 1, fragments, UInt8(chunk.count)]
+            return header + chunk
+        }
     }
+
 }
 
 struct Message: Equatable {
@@ -107,7 +116,7 @@ struct Photo {
 
     // An E1769 can send four zero bytes after a JPEG with both markers.
     // In the absence of a usable length, require a complete, decodable JPEG.
-    private static func decodes(_ data: Data) -> Bool {
+    static func decodes(_ data: Data) -> Bool {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               CGImageSourceGetType(source) as String? == "public.jpeg",
               CGImageSourceGetStatus(source) == .statusComplete,

@@ -44,6 +44,52 @@ private func packet(_ cmd: UInt8, _ type: UInt8, _ payload: [UInt8]) -> [UInt8] 
     func close() { closed = true }
 }
 
+private func testJPEG() throws -> Data {
+    // Encode a small test pattern in memory. Never use personal photos as fixtures.
+    let bytes = NSMutableData()
+    guard let context = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8,
+                                  bytesPerRow: 32, space: CGColorSpaceCreateDeviceGray(),
+                                  bitmapInfo: CGImageAlphaInfo.none.rawValue),
+          let destination = CGImageDestinationCreateWithData(bytes, "public.jpeg" as CFString, 1, nil)
+    else { throw Failed("Cannot prepare test JPEG") }
+    context.setFillColor(gray: 0.5, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: 16, height: 32))
+    guard let image = context.makeImage() else { throw Failed("No test image") }
+    CGImageDestinationAddImage(destination, image, nil)
+    try check(CGImageDestinationFinalize(destination))
+    return bytes as Data
+}
+
+// Serve an in-memory manifest and JPEG. No real network or user photos.
+private final class CameraFixture: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        guard let url = request.url, request.httpMethod == "GET",
+              request.value(forHTTPHeaderField: "User-Agent") == "TSClient/1.0" else {
+            client?.urlProtocol(self, didFailWithError: Failed("Unexpected HTTP request"))
+            return
+        }
+        let data: Data
+        switch url.path {
+        case "/files/media.config":
+            data = Data("DCIM/a photo.JPG".utf8)
+        case "/files/DCIM/a photo.JPG":
+            do { data = try testJPEG() }
+            catch { client?.urlProtocol(self, didFailWithError: error); return }
+        default:
+            client?.urlProtocol(self, didFailWithError: Failed("Unknown camera URL"))
+            return
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Length": String(data.count)])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
 @MainActor private enum Checks {
     static func codec() throws {
         let ai: [UInt8] = [0x55, 0xaa, 3, 4, 5, 0xa5, 0x5a]
@@ -73,7 +119,7 @@ private func packet(_ cmd: UInt8, _ type: UInt8, _ payload: [UInt8]) -> [UInt8] 
         for bad: [UInt8] in [[], [1], [1, 2, 1], [1, 1, 127], [1, 0]] {
             try mustReject { _ = try DeviceInfo(bad) }
         }
-        try check(Command.info.request([], sequence: 16).first == 0)
+        try check(try Command.info.requests([], sequence: 16, limit: 20).first?.first == 0)
     }
 
     static func startup() async throws {
@@ -153,19 +199,7 @@ private func packet(_ cmd: UInt8, _ type: UInt8, _ payload: [UInt8]) -> [UInt8] 
     }
 
     static func zeroLengthTrailer() async throws {
-        // Encode a small test pattern in memory. Never use personal photos as fixtures.
-        let bytes = NSMutableData()
-        guard let context = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8,
-                                      bytesPerRow: 32, space: CGColorSpaceCreateDeviceGray(),
-                                      bitmapInfo: CGImageAlphaInfo.none.rawValue),
-              let destination = CGImageDestinationCreateWithData(bytes, "public.jpeg" as CFString, 1, nil)
-        else { throw Failed("Cannot prepare test JPEG") }
-        context.setFillColor(gray: 0.5, alpha: 1)
-        context.fill(CGRect(x: 0, y: 0, width: 16, height: 32))
-        guard let image = context.makeImage() else { throw Failed("No test image") }
-        CGImageDestinationAddImage(destination, image, nil)
-        try check(CGImageDestinationFinalize(destination))
-        let jpeg = bytes as Data
+        let jpeg = try testJPEG()
         let terminal: [UInt8] = [0, 0, 0, 0, 0]
         var reads = [packet(0xe1, 2, [0])]
         for start in stride(from: 0, to: jpeg.count, by: 249) {
@@ -237,6 +271,90 @@ private func packet(_ cmd: UInt8, _ type: UInt8, _ payload: [UInt8]) -> [UInt8] 
         try check(waiting.closed && waiting.writes.count == 1)
     }
 
+    static func wifi() async throws {
+        let network = try CameraNetwork(ssid: "Test", password: "abcdefgh")
+        try check(network.payload == [1,1,1,2,4,84,101,115,116,3,8,97,98,99,100,101,102,103,104,4,1,0])
+        let pieces = try Command.wifi.requests(network.payload, sequence: 15, limit: 20)
+        try check(pieces.count == 2 && pieces[0].prefix(5) == [15,0xe6,1,16,15])
+        try check(pieces[1].prefix(5) == [0,0xe6,1,17,7])
+        try check(pieces.flatMap { $0.dropFirst(5) } == network.payload)
+        let startup = packet(0x27, 2, [0xff,1,255])
+        let ack = packet(0xe6, 2, [0])
+        let close = packet(0xe2, 2, [0])
+        let address = packet(0xe7, 3, Array("http://192.168.1.4/files".utf8))
+        let ok = packet(0xe7, 2, [0])
+        for replies in [[[ack + address], [ok]], [[ack], [ok + address]], [[ack], [address, ok]]] {
+            let link = Script([[startup]] + replies + [[close]])
+            let session = try await ReFrame.start(link: link)
+            let path = try await session.withCameraServer(network, live: false, waitForNetwork: { _,_ in }) {
+                try $0.file("media.config").absoluteString
+            }
+            try check(path == "http://192.168.1.4:8080/files/media.config")
+            try check(link.writes.map { $0[1] } == [0x27,0xe6,0xe7,0xe2])
+        }
+        let denied = Script([[startup], [ack], [packet(0xe8, 2, [254])]])
+        let session = try await ReFrame.start(link: denied)
+        do {
+            try await session.withStream(network: network) { _ in throw Failed("Refused stream was opened") }
+            throw Failed("RTSP refusal ignored")
+        } catch ReFrameError.connection(let message) { try check(message.contains("254")) }
+        try check(denied.closed && denied.writes.count == 3)
+        let live = packet(0xe8, 3, Array("rtsp://10.0.0.2/preview".utf8))
+        let stream = Script([[startup],[ack],[packet(0xe8, 2, [0]) + live],[close]])
+        let camera = try await ReFrame.start(link: stream)
+        do {
+            try await camera.withCameraServer(network, live: true, waitForNetwork: { _,_ in }) { endpoint in
+                try check(endpoint.url.path == "/preview")
+                throw CancellationError()
+            }
+        } catch is CancellationError {}
+        try check(stream.closed && stream.writes.map { $0[1] } == [0x27,0xe6,0xe8,0xe2])
+        let mask = Script([[packet(0x27,2,[1,1,80,0xa3,1,7])]])
+        try check(try await ReFrame(link: mask).wifiMask() == 7)
+    }
+
+    static func gallery() throws {
+        let manifest = #"{"files":["/photo 1.jpg",{"name":"dir/pic.JPEG"},"dir/pic.JPEG","a.mp4","../../x.jpg"]}"#
+        let names = try Gallery.parse(Data(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n" + manifest).utf8))
+        try check(names == ["photo 1.jpg","dir/pic.JPEG"])
+        try check(try Gallery.parse(Data("A.JPG\r\nphoto.jpg\nmovie.mp4".utf8)) == ["A.JPG","photo.jpg"])
+        try check(try Gallery.select(names, requested: names[1]) == names[1])
+        try mustReject { _ = try Gallery.select(names, requested: nil) }
+        try mustReject { _ = try Gallery.select([], requested: nil) }
+        try mustReject { _ = try Gallery.select(names, requested: "missing.jpg") }
+        let timed = ["20260417132300000.JPG", "20260317101010000.JPG"]
+        try check(try Gallery.select(timed, requested: nil) == timed[0])
+        let server = try CameraEndpoint(Array("http://192.168.49.2:80/DCIM?key=1".utf8), live: false)
+        try check(try server.file("folder/a b.JPG").absoluteString == "http://192.168.49.2:80/DCIM/folder/a%20b.JPG?key=1")
+        for bad in ["http://example.com", "file:///tmp/a.jpg","http://127.0.0.1","http://user@10.0.0.1"] {
+            try mustReject { _ = try CameraEndpoint(Array(bad.utf8), live: false) }
+        }
+        for bad in ["../a.jpg", "pics/../a.jpg", "a.jpg\n", "/a.jpg", "http://other/file.jpg"] {
+            try mustReject { _ = try server.file(bad) }
+        }
+    }
+
+    static func httpGallery() async throws {
+        let endpoint = try CameraEndpoint(Array("http://192.168.1.3/files/".utf8), live: false)
+        let gallery = Gallery(server: endpoint, testProtocol: CameraFixture.self)
+        let names = try await gallery.list()
+        try check(names == ["DCIM/a photo.JPG"])
+        let bytes = try await gallery.fetch(names[0])
+        try check(bytes == (try testJPEG()))
+    }
+
+    static func shutter() async throws {
+        let link = Script([[packet(0xe1, 2, [0]), [0,0,0,0,0]], [packet(0xe2, 2, [0])]])
+        try await ReFrame(link: link).takePhoto()
+        try check(link.writes == [[0,0xe1,1,0,1,0], [1,0xe2,1,0,0]])
+        let busy = Script([[packet(0xe1, 2, [1])]])
+        do {
+            try await ReFrame(link: busy).takePhoto()
+            throw Failed("Ignored busy shutter")
+        } catch ReFrameError.refused(command: 0xe1, status: 1) {}
+        try check(busy.writes.count == 1)
+    }
+
     static func bluetooth() throws {
         try check(ClassicLink.matches("ReFrame-TEMP-XYZ") && !ClassicLink.matches("Other headset"))
         let link = ClassicLink()
@@ -259,8 +377,12 @@ private func packet(_ cmd: UInt8, _ type: UInt8, _ payload: [UInt8]) -> [UInt8] 
         try await Checks.zeroLengthTrailer()
         try await Checks.photos()
         try await Checks.failures()
+        try await Checks.wifi()
+        try Checks.gallery()
+        try await Checks.httpGallery()
+        try await Checks.shutter()
         try Checks.bluetooth()
-        print("9 suites passed: codec, startup, status, camera and media, E1769 ordering, zero trailer, photos, failures, Bluetooth selectors")
+        print("13 suites passed: codec, startup, status, camera and media, E1769 ordering, zero trailer, photos, failures, Wi-Fi, gallery, HTTP download, shutter, Bluetooth selectors")
     }
 }
 #else
@@ -273,6 +395,10 @@ final class ProtocolTests: XCTestCase {
     func testZeroLengthTrailer() async throws { try await Checks.zeroLengthTrailer() }
     func testPhotos() async throws { try await Checks.photos() }
     func testFailures() async throws { try await Checks.failures() }
+    func testWiFi() async throws { try await Checks.wifi() }
+    func testGallery() async throws { try await Checks.gallery() }
+    func testHTTPGallery() async throws { try await Checks.httpGallery() }
+    func testShutter() async throws { try await Checks.shutter() }
     func testBluetooth() async throws { try await Checks.bluetooth() }
 }
 #endif

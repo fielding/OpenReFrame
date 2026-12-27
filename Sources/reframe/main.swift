@@ -11,13 +11,22 @@ Usage: reframe <command> [--device "exact paired name"] [--json] [--trace]
   info                 Read model, Bluetooth firmware and battery
   camera               Read camera chip and firmware without taking a photo
   media                Read storage usage and media counts
+  wifi                 Read the Wi-Fi mode mask without changing networks
+  snap                 Take a full-size photo on the glasses
+  photos               List original JPEGs over the glasses' Wi-Fi
+  pull FILE.jpg        Copy a gallery photo over Wi-Fi (optional --name REMOTE)
+  preview -            Pipe successive Bluetooth JPEGs (optional --frames N)
+  stream [-]           Play RTSP with ffplay, or pipe MPEG-TS with ffmpeg (-)
   capture FILE.jpg     Take one AI-mode photo and save a new JPEG via Bluetooth
 
+For photos, pull and stream, join the temporary network shown in the terminal.
+Use --join for automatic hotspot association (temporarily disconnects Wi-Fi).
+Alternatively use --ssid NAME to have the glasses join your Wi-Fi (password prompt).
 Use --trace for connection and packet metadata on stderr.
 Pair and connect in macOS Bluetooth settings first. Quit other companion apps.
 """
 
-enum Command: String { case list, battery, info, camera, media, capture }
+enum Command: String { case list, battery, info, camera, media, wifi, snap, photos, pull, preview, stream, capture }
 
 struct Options {
     let command: Command
@@ -25,6 +34,11 @@ struct Options {
     var file: URL?
     var json = false
     var trace = false
+    var join = false
+    var ssid: String?
+    var remoteName: String?
+    var pipe = false
+    var frames: Int?
 
     init(_ args: [String]) throws {
         guard let first = args.first, let command = Command(rawValue: first) else {
@@ -34,6 +48,21 @@ struct Options {
         var rest = args.dropFirst()
         while let arg = rest.popFirst() {
             switch arg {
+            case "--name" where command == .pull && remoteName == nil:
+                guard let name = rest.popFirst(), !name.isEmpty else { throw ReFrameError.invalid(usage) }
+                remoteName = name
+            case "--join" where [.photos, .pull, .stream].contains(command) && !join && ssid == nil:
+                join = true
+            case "--ssid" where !join && [.photos, .pull, .stream].contains(command) && ssid == nil:
+                guard let name = rest.popFirst(), !name.isEmpty else { throw ReFrameError.invalid(usage) }
+                ssid = name
+            case "--frames" where command == .preview && frames == nil:
+                guard let value = rest.popFirst(), let count = Int(value), count > 0 else {
+                    throw ReFrameError.invalid("Expected a positive frame count.")
+                }
+                frames = count
+            case "-" where (command == .stream || command == .preview) && !pipe:
+                pipe = true
             case "--trace" where !trace:
                 trace = true
             case "--json" where !json:
@@ -44,13 +73,16 @@ struct Options {
                 }
                 device = name
             default:
-                guard command == .capture, file == nil, !arg.hasPrefix("-") else {
+                guard [.capture, .pull].contains(command), file == nil, !arg.hasPrefix("-") else {
                     throw ReFrameError.invalid(usage)
                 }
                 file = URL(fileURLWithPath: arg)
             }
         }
-        if command == .capture {
+        if command == .preview && !pipe { throw ReFrameError.invalid("Use preview - with a pipe or output redirection.") }
+        if pipe && isatty(STDOUT_FILENO) != 0 { throw ReFrameError.invalid("Redirect binary output to a pipe or file.") }
+        if (command == .stream || command == .preview) && json { throw ReFrameError.invalid("Streaming does not support --json.") }
+        if command == .capture || command == .pull {
             guard let file, ["jpg", "jpeg"].contains(file.pathExtension.lowercased()) else {
                 throw ReFrameError.invalid("Supply a new .jpg or .jpeg output path.")
             }
@@ -93,8 +125,15 @@ struct Receipt: Encodable {
         let ms = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
         FileHandle.standardError.write(Data("[+\(ms)ms] \(message)\n".utf8))
     }
+    let player = options.command == .stream ? try Player(pipe: options.pipe) : nil
+    let network = try cameraNetwork(options)
     let glasses = try await ReFrame.connect(named: options.device, trace: options.trace ? trace : nil)
     defer { glasses.close() }
+    var association: Task<Void, Never>?
+    if options.join, let network {
+        association = Task.detached { await joinCameraWiFi(network) }
+    }
+    defer { association?.cancel() }
     switch options.command {
     case .list: break
     case .battery:
@@ -109,9 +148,41 @@ struct Receipt: Encodable {
     case .media:
         let m = try await glasses.media()
         try options.output(m, "\(m.photos) photos, \(m.videos) videos, \(m.audio) audio | \(m.usedMiB) MiB used, \(m.freeMiB) MiB free")
-    case .capture:
+    case .wifi:
+        let mask = try await glasses.wifiMask()
+        try options.output(["mask": mask.map(Int.init)], mask.map { String(format: "Wi-Fi mode mask 0x%02X", $0) } ?? "No Wi-Fi mode mask reported")
+    case .snap:
+        try await glasses.takePhoto()
+        try options.output(["accepted": true], "Photo request accepted. Check the glasses with reframe media.")
+    case .photos:
+        guard let network else { throw ReFrameError.invalid(usage) }
+        let names = try await glasses.photos(network: network)
+        try options.output(names, names.isEmpty ? "No JPEGs found." : names.joined(separator: "\n"))
+    case .preview:
+        var count = 0
+        while count < (options.frames ?? Int.max) {
+            try Task.checkCancellation()
+            let jpeg = try await glasses.captureJPEG()
+            guard let image = CGImageSourceCreateWithData(jpeg as CFData, nil),
+                  CGImageSourceCreateImageAtIndex(image, 0, nil) != nil else {
+                throw ReFrameError.invalid("Could not decode preview frame.")
+            }
+            try FileHandle.standardOutput.write(contentsOf: jpeg)
+            count += 1
+            if options.trace { trace("preview frame \(count), \(jpeg.count) bytes") }
+            if options.frames != count { try await Task.sleep(for: .milliseconds(300)) }
+        }
+    case .stream:
+        guard let network, let player else { throw ReFrameError.invalid(usage) }
+        try await glasses.withStream(network: network) { url in try await player.play(url) }
+    case .capture, .pull:
         guard let file = options.file else { throw ReFrameError.invalid(usage) }
-        let bytes = try await glasses.captureJPEG()
+        let bytes: Data
+        if let network {
+            bytes = try await glasses.downloadJPEG(named: options.remoteName, network: network)
+        } else {
+            bytes = try await glasses.captureJPEG()
+        }
         guard let image = CGImageSourceCreateWithData(bytes as CFData, nil),
               CGImageSourceGetStatus(image) == .statusComplete,
               CGImageSourceCreateImageAtIndex(image, 0, nil) != nil else {
@@ -128,7 +199,7 @@ if args.isEmpty || args.contains("--help") || args.contains("-h") {
     exit(0)
 }
 
-Task { @MainActor in
+let job = Task { @MainActor in
     do {
         try await run(Options(args))
         exit(0)
@@ -137,5 +208,10 @@ Task { @MainActor in
         exit(1)
     }
 }
+signal(SIGPIPE, SIG_IGN)
+signal(SIGINT, SIG_IGN)
+let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+interrupt.setEventHandler { job.cancel() }
+interrupt.resume()
 // Keep the main run loop available for IOBluetooth service and channel callbacks.
 RunLoop.main.run()

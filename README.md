@@ -2,7 +2,7 @@
 
 A Swift library and command-line tool for talking to ReFrame Moment camera glasses over Bluetooth Classic on macOS. No phone, vendor account, cloud API, or third-party binary SDK is required by the code.
 
-**Experimental.** Tested on a ReFrame Moment E1769 running Bluetooth firmware 0.1.1.5. Direct Mac tests confirmed replies for `info`, `battery`, `camera` (V821), and `media`. The `capture` command also saved a decodable **200 × 125 JPEG** directly over Bluetooth in about three seconds on this unit. This is a low-resolution AI image. Full-resolution Wi-Fi transfer and video streaming remain unimplemented.
+**Experimental.** Tested on a ReFrame Moment E1769 running Bluetooth firmware 0.1.1.5. Direct Mac tests confirmed replies for `info`, `battery`, `camera` (V821), and `media`. The `capture` command also saved a decodable **200 × 125 JPEG** directly over Bluetooth in about three seconds on this unit. This is a low-resolution AI image. The device reports Wi-Fi mask `0x07`. See below for experimental gallery downloads and video support.
 
 ## First connection
 
@@ -30,7 +30,7 @@ Trace messages go to stderr and include elapsed time, channel, command IDs and b
 
 ## Commands
 
-Run `.build/release/reframe` followed by one of the commands below. Add `--json` for scripts. Diagnostics go to stderr and failures return a nonzero exit status.
+Run `.build/release/reframe` followed by one of the commands below. Add `--json` for scripts except when streaming binary data or playing video. Diagnostics go to stderr and failures return a nonzero exit status.
 
 | Command | Operation |
 | --- | --- |
@@ -40,8 +40,43 @@ Run `.build/release/reframe` followed by one of the commands below. Add `--json`
 | `camera` | Read the camera chip ID and firmware without taking a picture |
 | `media` | Read used and free MiB, photo, video and audio counts |
 | `capture shot.jpg` | Ask for one AI-mode JPEG over Bluetooth and save it locally |
+| `wifi` | Read the advertised Wi-Fi mask over Bluetooth |
+| `snap` | Take one regular photo and keep it on the glasses |
+| `photos` | List the JPEGs in the Wi-Fi gallery |
+| `pull original.jpg` | Save the single or newest timestamped original to a new file |
+| `stream` | Ask the camera for RTSP video and play it with ffplay |
+| `stream -` | Write RTSP video as MPEG-TS on stdout using ffmpeg |
+| `preview -` | Emit repeated low-resolution Bluetooth JPEGs on stdout |
 
-**Only `capture` requests a photo.** Aim at a test object, respect people's privacy and use a new filename. The CLI checks the JPEG with ImageIO and refuses to overwrite existing files. This is the smaller AI image. Its resolution depends on firmware. The library does not sync the gallery, record video, stream, flash firmware or change settings.
+## Download an original
+
+Use a test object and a new output path. If you already have a saved photo, skip `snap`. The orange shutter button also works. The CLI never requests deletion or overwrites an existing file.
+
+~~~sh
+rf=.build/release/reframe
+"$rf" snap
+"$rf" media
+"$rf" pull original.jpg --join --trace
+sips -g pixelWidth -g pixelHeight original.jpg
+~~~
+
+For `pull`, `photos` or `stream`, the CLI requests a temporary hotspot on the glasses. With `--join`, OpenReFrame asks CoreWLAN to associate to that exact network automatically. This temporarily switches the Mac away from its usual Wi-Fi and may interrupt internet access. If macOS cannot find it, the CLI shows manual instructions. If the network does not reconnect after the command, select your normal Wi-Fi again.
+
+For manual setup, omit `--join`. Find **Wi-Fi network** and **Wi-Fi password** at the top of your terminal. Choose that AiGlass network in the Mac Wi-Fi menu, enter the generated password and stay connected even without internet access. Keep the credentials out of bug reports. Rejoin your normal network afterward. Every invocation generates new credentials. If the command times out, use the next invocation's credentials.
+
+With multiple photos, `pull` uses the greatest timestamp in the filenames when it can identify a unique newest image. To choose one yourself, run `photos`, then `pull original.jpg --name "exact/remote.jpg"`. A new connection is needed for each command.
+
+Alternatively use `--ssid NAME` on those three commands while the Mac is on a trusted, isolated 2.4 GHz network. You will be prompted locally for a password, which is sent to the glasses over Bluetooth. Use a temporary network password. The firmware may retain it. Gallery HTTP and RTSP may be unencrypted. A VPN or hotspot client isolation may block access. The tool uses only the address the glasses report, requires a private IPv4 address on a directly connected subnet, and refuses HTTP redirects.
+
+## Video and Bluetooth preview
+
+With a supported camera and ffplay in your PATH, run `"$rf" stream --trace` to request RTSP, or `"$rf" stream - | ffplay -i -` to pipe video through ffmpeg. A status of 6 or 254 on E8 means the firmware refused this mode. The Wi-Fi capability mask alone does not establish RTSP support. Ctrl-C requests cleanup. Avoid starting a transfer during recording.
+
+For a slow preview independent of RTSP or Wi-Fi, use repeated Bluetooth snapshots. Each frame requests a new photo and can trigger a shutter sound or light. On the test unit one Bluetooth capture took roughly three seconds. This is a series of stills without audio. Omit `--frames` to continue until Ctrl-C.
+
+~~~sh
+"$rf" preview - --frames 3 | ffplay -f mjpeg -probesize 32 -analyzeduration 0 -i pipe:0 -autoexit
+~~~
 
 ## Swift API
 
@@ -70,6 +105,8 @@ func inspectGlasses() async throws {
 ~~~
 
 Run on the main actor with a live macOS run loop. A GUI app should include `NSBluetoothAlwaysUsageDescription`. See [the CLI](Sources/reframe/main.swift) for a command-line example. Each connection supports one operation at a time. Await completion before the next call. A failed exchange closes the connection to avoid mistaking delayed replies for new data. Reconnect before retrying. The library returns JPEG bytes with `try await glasses.captureJPEG()`.
+
+Use `try await glasses.takePhoto()` for the regular shutter. For one Wi-Fi operation, construct a `CameraNetwork` with `try CameraNetwork.temporary()`, present its credentials privately, and call `photos(network:)`, `downloadJPEG(named:network:)` or `withStream(network:play:)`. Keep the operation alive while the user joins Wi-Fi. The RTSP URL expires at the end of the playback closure.
 
 ## Development
 

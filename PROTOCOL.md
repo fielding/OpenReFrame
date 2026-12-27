@@ -22,7 +22,7 @@ Each packet starts with five bytes, followed by the specified number of data byt
 | 3 | High nibble is the last fragment index, low nibble the current index |
 | 4 | Payload length in bytes for this fragment |
 
-A read can contain less than one packet or several. The reader joins matching fragments in order. It skips interleaved assistant envelopes delimited by `55 AA` and `A5 5A`. The sequence field may skip values. A fragment index gap fails the exchange. Outgoing requests fit within the default 20-byte packet size. All examples are hexadecimal.
+A read can contain less than one packet or several. The reader joins matching fragments in order. It skips interleaved assistant envelopes delimited by `55 AA` and `A5 5A`. The sequence field may skip values. A fragment index gap fails the exchange. Outgoing commands use the declared packet size or a 20-byte fallback and at most 16 fragments. All examples are hexadecimal.
 
 | Request, assuming sequence zero | Result |
 | --- | --- |
@@ -41,6 +41,16 @@ E9, EA and EF require a zero-status response and a data notification, in either 
 The E1769 can send the E9 and EF notifications before the corresponding acknowledgement. EA can arrive in the opposite order. The two packets can share one RFCOMM read or span multiple reads. For photos, camera-close (E2) and work-state (F6) notifications may precede the E3 trailer. Wait for that trailer even if the camera has already shut down.
 
 The optional capture trace counts changes in the transport sequence that skip the expected next value. A gap can include other traffic. Without a byte count, even an image that decodes could have visible artifacts.
+
+## Gallery and RTSP
+
+The E1769 returned 07 for field A3. The three low bits describe joining an external access point, hosting an access point on the glasses, and Wi-Fi Direct. This client implements the first two modes. These flags indicate transport support only.
+
+1. A regular shutter request uses E1 with mode 00. Wait 2.5 seconds for the camera to save, discard unsolicited bytes from that interval, then request E2. Do not send E2 after a refused shutter. A previous build parsed unrelated data during the save window and failed even though the file was stored.
+2. E6 configures Wi-Fi using four type-length-value fields in order. Field 1 selects mode 01 for glasses AP or 00 for an existing AP. Fields 2 and 3 carry the UTF-8 network name and password. Field 4 selects channel 00. Never log the E6 payload.
+3. E7 with no payload starts the file server. E8 with three zero bytes requests default-quality RTSP. Listen for endpoint notifications across both exchanges. Work state F6 going from 0D to 03 can mean a dropped file session. EC reports Wi-Fi state.
+4. For gallery access, fetch media.config relative to the reported server path. Use port 8080 when omitted. Parse filenames from text or JSON and percent-encode each path. Only JPEG downloads are implemented. Network selection is manual by default. The optional CoreWLAN join is restricted to the exact generated SSID.
+5. End an accepted session with E2. A refusal on E8 is distinct from a network failure. The client does not retry an unsupported stream request.
 
 ## Hardware checklist
 
